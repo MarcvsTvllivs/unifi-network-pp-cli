@@ -258,6 +258,12 @@ func newMCPClient() (*client.Client, error) {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
 	c := client.New(cfg, 60*time.Second, 0)
+	// Upgrade the generated api_key client to speak the UniFi controller
+	// protocol (cookie login + CSRF, /proxy/network prefix, __SITE__
+	// substitution, UNIFI_HOST base URL, self-signed TLS), exactly as the CLI
+	// does in root.go. Without this every MCP controller call ships a literal
+	// __SITE__ to the default host and never authenticates.
+	client.InstallUnifiTransport(c, cfg)
 	// Agents calling through MCP need fresh data every call. The on-disk
 	// response cache survives across MCP server invocations, so a
 	// DELETE/PATCH followed by a GET would otherwise return the

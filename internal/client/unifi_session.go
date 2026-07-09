@@ -134,7 +134,11 @@ func (rt *unifiRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 			retry.Body = body
 		}
 		rt.prepare(retry)
-		return rt.base.RoundTrip(retry)
+		retryResp, retryErr := rt.base.RoundTrip(retry)
+		if retryErr == nil {
+			rt.captureCSRF(retryResp.Header) // token rotates per response; keep the retry path symmetric with the first attempt
+		}
+		return retryResp, retryErr
 	}
 	return resp, nil
 }
@@ -176,6 +180,21 @@ func (rt *unifiRoundTripper) prepare(req *http.Request) {
 			req.URL.RawPath = unifiOSPrefix + req.URL.RawPath
 		}
 	}
+
+	// Attach the session cookie ourselves. http.Client consults its jar and
+	// stamps the Cookie header *before* handing the request to the transport —
+	// which is before ensureSession has logged in. On a cold process the jar is
+	// therefore empty at stamp time and the first data request goes out
+	// unauthenticated (401). The 401 retry below is worse: it dispatches through
+	// rt.base, which never consults a jar at all. The transport owns the login,
+	// so the transport owns the cookie. Del first, because this also runs on the
+	// retry path where the cloned request still carries the stale header, and
+	// because the outer Client may already have stamped one from the same jar.
+	req.Header.Del("Cookie")
+	for _, ck := range rt.jar.Cookies(req.URL) {
+		req.AddCookie(ck)
+	}
+
 	if csrf != "" && unifiIsMutating(req.Method) {
 		req.Header.Set(csrfRequestHeader, csrf)
 	}
@@ -238,7 +257,14 @@ func (rt *unifiRoundTripper) loginLocked(ctx context.Context) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	loginClient := &http.Client{Transport: rt.base, Jar: rt.jar, Timeout: loginTimeout}
+	// Deliberately no Jar: a re-login must not carry the *previous* session
+	// cookie. UniFi OS applies its CSRF guard to every authenticated POST —
+	// /api/auth/login included — so a cookie-bearing re-login with no matching
+	// X-CSRF-Token is refused 403, which the block below would then have to
+	// guess at. An unauthenticated login needs no CSRF token, so shedding the
+	// cookie sidesteps the guard entirely. Response cookies are stored into
+	// rt.jar below, exactly as http.Client would have.
+	loginClient := &http.Client{Transport: rt.base, Timeout: loginTimeout}
 	resp, err := loginClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("UniFi login to %s failed: %w", rt.settings.Host, err)
@@ -247,14 +273,32 @@ func (rt *unifiRoundTripper) loginLocked(ctx context.Context) error {
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		hint := "check UNIFI_USERNAME/UNIFI_PASSWORD; use a local controller admin account, not a UI.com cloud (SSO/MFA) login"
-		if resp.StatusCode == http.StatusBadRequest && rt.isUnifiOS {
+		switch {
+		case resp.StatusCode == http.StatusForbidden:
+			// The controller accepted the request and refused it — that is not a
+			// wrong password, and saying so sends people to re-check credentials
+			// that were fine all along.
+			hint = "the controller refused the login rather than rejecting the password: the account may lack admin rights, or a reverse proxy may be stripping the CSRF/cookie headers"
+		case resp.StatusCode == http.StatusBadRequest && rt.isUnifiOS:
 			hint += "; if this is a self-hosted Network application set UNIFI_CONTROLLER_TYPE=direct"
 		}
 		return fmt.Errorf("UniFi login failed (HTTP %d): %s — %s", resp.StatusCode, strings.TrimSpace(string(body)), hint)
 	}
-	// Capture the CSRF token directly (we already hold rt.mu).
+
+	// Persist the session cookie for prepare() to stamp onto every later request.
+	rt.jar.SetCookies(req.URL, resp.Cookies())
+
+	// Capture the CSRF token directly (we already hold rt.mu). UniFi OS echoes it
+	// in a response header; legacy Network applications hand it back as the
+	// csrf_token cookie instead.
 	if v := firstHeader(resp.Header, "x-updated-csrf-token", "x-csrf-token"); v != "" {
 		rt.csrfToken = v
+	} else {
+		for _, ck := range resp.Cookies() {
+			if ck.Name == "csrf_token" && ck.Value != "" {
+				rt.csrfToken = ck.Value
+			}
+		}
 	}
 	rt.loggedIn = true
 	return nil

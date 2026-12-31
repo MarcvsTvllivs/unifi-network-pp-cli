@@ -12,9 +12,12 @@
 // mutator hook), this installs an http.RoundTripper that wraps every request:
 // it substitutes the __SITE__ path sentinel, prepends the UniFi OS prefix,
 // logs in lazily, attaches the CSRF header on mutating verbs, and re-auths once
-// on 401. Integration API paths pass straight through (the generated X-API-KEY
-// header is all they need). The whole thing is a no-op under PRINTING_PRESS_VERIFY
-// so the verify/mock harness keeps talking plain HTTP to its httptest server.
+// when the controller refuses the session. The session is kept on disk between
+// processes (see unifi_session_store.go), because UniFi OS allows only a handful
+// of logins per minute and answers 429 after that. Integration API paths pass
+// straight through (the generated X-API-KEY header is all they need). The whole
+// thing is a no-op under PRINTING_PRESS_VERIFY so the verify/mock harness keeps
+// talking plain HTTP to its httptest server.
 package client
 
 import (
@@ -26,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -70,9 +74,10 @@ func InstallUnifiTransport(c *Client, cfg *config.Config) {
 	base.TLSClientConfig = &tls.Config{InsecureSkipVerify: !settings.VerifySSL} //nolint:gosec // gated by UNIFI_VERIFY_SSL
 
 	c.HTTPClient.Transport = &unifiRoundTripper{
-		base:     base,
-		settings: settings,
-		jar:      jar,
+		base:        base,
+		settings:    settings,
+		jar:         jar,
+		sessionFile: sessionFilePath(cfg, settings),
 	}
 	c.HTTPClient.Jar = jar
 	// The generated CheckRedirect re-derives an X-API-KEY header on each hop,
@@ -84,8 +89,12 @@ type unifiRoundTripper struct {
 	settings config.UnifiSettings
 	jar      http.CookieJar
 
+	sessionFile string // stored session for this host and user; "" = keep in memory only
+
 	mu        sync.Mutex
 	loggedIn  bool
+	restored  bool // the current session came from sessionFile, not from a login by this process
+	noRestore bool // sessionFile was already tried (or ForceLogin was called)
 	probed    bool
 	isUnifiOS bool
 	csrfToken string
@@ -111,16 +120,12 @@ func (rt *unifiRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil {
 		return nil, err
 	}
-	rt.captureCSRF(resp.Header)
 
-	// One transparent re-auth on 401 (session expired mid-run). Only retry
-	// when the body is replayable (GET, or a request that carries GetBody).
-	if resp.StatusCode == http.StatusUnauthorized && (req.Body == nil || req.GetBody != nil) {
-		_ = resp.Body.Close() // discarding the 401 body before the re-auth retry; close error is not actionable here
+	// One transparent re-auth when the controller refuses the session. Only
+	// retry when the body is replayable (GET, or a request that carries GetBody).
+	if (req.Body == nil || req.GetBody != nil) && rt.sessionRefused(req, resp.StatusCode) {
+		_ = resp.Body.Close() // discarding the refusal body before the re-auth retry; close error is not actionable here
 
-		rt.mu.Lock()
-		rt.loggedIn = false
-		rt.mu.Unlock()
 		if err := rt.ensureSession(req.Context()); err != nil {
 			return nil, err
 		}
@@ -134,16 +139,39 @@ func (rt *unifiRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 			retry.Body = body
 		}
 		rt.prepare(retry)
-		retryResp, retryErr := rt.base.RoundTrip(retry)
-		if retryErr == nil {
-			rt.captureCSRF(retryResp.Header) // token rotates per response; keep the retry path symmetric with the first attempt
+		resp, err = rt.base.RoundTrip(retry)
+		if err != nil {
+			return nil, err
 		}
-		return retryResp, retryErr
 	}
+	rt.captureSession(req.URL, resp) // the token rotates per response, on the retry path too
 	return resp, nil
 }
 
-// ensureSession resolves the controller type (once) and logs in (when needed).
+// sessionRefused reports whether a response means "log in again and retry", and
+// drops the session if it does. A 401 always does. A 403 does only when the
+// session came from disk (its CSRF token may be stale); after a login by this
+// process a 403 is a real permission refusal. If another goroutine has already
+// replaced the session this request was sent with, the retry uses the new one
+// instead of spending another login.
+func (rt *unifiRoundTripper) sessionRefused(req *http.Request, status int) bool {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	current := rt.cookieHeader(req.URL) == req.Header.Get("Cookie")
+	if status == http.StatusForbidden && current && !rt.restored {
+		return false
+	}
+	if current {
+		rt.loggedIn = false
+	}
+	return true
+}
+
+// ensureSession resolves the controller type (once), picks up the stored session
+// (once) and logs in (when needed).
 func (rt *unifiRoundTripper) ensureSession(ctx context.Context) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -156,6 +184,12 @@ func (rt *unifiRoundTripper) ensureSession(ctx context.Context) error {
 	if !rt.probed {
 		rt.isUnifiOS = rt.detectUnifiOS(ctx)
 		rt.probed = true
+	}
+	if !rt.noRestore {
+		rt.noRestore = true
+		if rt.restoreSessionLocked() {
+			return nil
+		}
 	}
 	return rt.loginLocked(ctx)
 }
@@ -191,8 +225,8 @@ func (rt *unifiRoundTripper) prepare(req *http.Request) {
 	// retry path where the cloned request still carries the stale header, and
 	// because the outer Client may already have stamped one from the same jar.
 	req.Header.Del("Cookie")
-	for _, ck := range rt.jar.Cookies(req.URL) {
-		req.AddCookie(ck)
+	if ck := rt.cookieHeader(req.URL); ck != "" {
+		req.Header.Set("Cookie", ck)
 	}
 
 	if csrf != "" && unifiIsMutating(req.Method) {
@@ -279,6 +313,8 @@ func (rt *unifiRoundTripper) loginLocked(ctx context.Context) error {
 			// wrong password, and saying so sends people to re-check credentials
 			// that were fine all along.
 			hint = "the controller refused the login rather than rejecting the password: the account may lack admin rights, or a reverse proxy may be stripping the CSRF/cookie headers"
+		case resp.StatusCode == http.StatusTooManyRequests:
+			hint = "too many logins in a short time, the credentials were not checked: wait about a minute and try again"
 		case resp.StatusCode == http.StatusBadRequest && rt.isUnifiOS:
 			hint += "; if this is a self-hosted Network application set UNIFI_CONTROLLER_TYPE=direct"
 		}
@@ -301,18 +337,38 @@ func (rt *unifiRoundTripper) loginLocked(ctx context.Context) error {
 		}
 	}
 	rt.loggedIn = true
+	rt.restored = false
+	rt.saveSessionLocked()
 	return nil
 }
 
-// captureCSRF stores the rotating CSRF token from any response that carries one.
-func (rt *unifiRoundTripper) captureCSRF(h http.Header) {
-	v := firstHeader(h, "x-updated-csrf-token", "x-csrf-token")
-	if v == "" {
-		return
-	}
+// captureSession keeps the rotating CSRF token and any renewed session cookie
+// from a response, and updates the stored session when either changed.
+func (rt *unifiRoundTripper) captureSession(u *url.URL, resp *http.Response) {
 	rt.mu.Lock()
-	rt.csrfToken = v
-	rt.mu.Unlock()
+	defer rt.mu.Unlock()
+	changed := false
+	if v := firstHeader(resp.Header, "x-updated-csrf-token", "x-csrf-token"); v != "" && v != rt.csrfToken {
+		rt.csrfToken = v
+		changed = true
+	}
+	if cks := resp.Cookies(); len(cks) > 0 {
+		before := rt.cookieHeader(u)
+		rt.jar.SetCookies(u, cks)
+		changed = changed || rt.cookieHeader(u) != before
+	}
+	if changed {
+		rt.saveSessionLocked()
+	}
+}
+
+// cookieHeader renders the jar's cookies for u as a Cookie header value.
+func (rt *unifiRoundTripper) cookieHeader(u *url.URL) string {
+	r := http.Request{Header: http.Header{}}
+	for _, ck := range rt.jar.Cookies(u) {
+		r.AddCookie(ck)
+	}
+	return r.Header.Get("Cookie")
 }
 
 func firstHeader(h http.Header, names ...string) string {

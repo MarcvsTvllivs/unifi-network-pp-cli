@@ -5,6 +5,7 @@ package cli
 
 import (
 	"fmt"
+	"github.com/MarcvsTvllivs/unifi-network-pp-cli/internal/client"
 	"github.com/MarcvsTvllivs/unifi-network-pp-cli/internal/config"
 	"github.com/spf13/cobra"
 	"os"
@@ -167,6 +168,9 @@ func newAuthLogoutCmd(flags *rootFlags) *cobra.Command {
 
 			if err := cfg.ClearTokens(); err != nil {
 				return configErr(fmt.Errorf("clearing tokens: %w", err))
+			}
+			if err := client.ClearSessions(cfg); err != nil {
+				return configErr(fmt.Errorf("clearing stored UniFi sessions: %w", err))
 			}
 
 			// Identify which (if any) auth env var is still exported so the

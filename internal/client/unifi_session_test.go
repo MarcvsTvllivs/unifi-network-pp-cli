@@ -7,6 +7,8 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +30,7 @@ type fakeUnifiOS struct {
 	dataRequests    int
 	dataCookies     []string // raw Cookie header of each data request
 	expireFirstData bool     // 401 the first data request even with a good cookie
+	refuseNext      int      // answer the next data request with this status, once
 }
 
 func (f *fakeUnifiOS) server(t *testing.T) *httptest.Server {
@@ -66,7 +69,14 @@ func (f *fakeUnifiOS) server(t *testing.T) *httptest.Server {
 		n := f.dataRequests
 		f.dataCookies = append(f.dataCookies, r.Header.Get("Cookie"))
 		expire := f.expireFirstData
+		refuse := f.refuseNext
+		f.refuseNext = 0
 		f.mu.Unlock()
+
+		if refuse != 0 {
+			http.Error(w, `{"meta":{"rc":"error"}}`, refuse)
+			return
+		}
 
 		ck, err := r.Cookie("TOKEN")
 		if err != nil || ck.Value != "sess-1" || (expire && n == 1) {
@@ -178,6 +188,74 @@ func TestUnifiRoundTripReAuthDoesNotTripCSRFGuard(t *testing.T) {
 	}
 	if !strings.Contains(fake.dataCookies[1], "TOKEN=sess-1") {
 		t.Errorf("replayed request Cookie = %q, want the fresh TOKEN — the retry bypassed the jar", fake.dataCookies[1])
+	}
+}
+
+// Every CLI call is a new process. UniFi OS answers logins with 429 after about
+// five in a minute, so the calls must share one stored session, and log in again
+// only when the controller refuses it.
+func TestUnifiSessionIsReusedAcrossProcesses(t *testing.T) {
+	fake := &fakeUnifiOS{}
+	srv := fake.server(t)
+	file := filepath.Join(t.TempDir(), "conf", "session-test.json")
+
+	// call simulates one process: a fresh transport and an empty jar.
+	call := func(wantStatus, wantLogins int) {
+		t.Helper()
+		rt, c := newTestRT(t, srv)
+		rt.sessionFile = file
+		resp, err := c.Get(srv.URL + "/api/s/__SITE__/stat/device")
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("got HTTP %d, want %d", resp.StatusCode, wantStatus)
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if fake.logins != wantLogins {
+			t.Fatalf("logins = %d, want %d", fake.logins, wantLogins)
+		}
+	}
+	refuse := func(status int) {
+		fake.mu.Lock()
+		fake.refuseNext = status
+		fake.mu.Unlock()
+	}
+
+	for range 20 {
+		call(http.StatusOK, 1)
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatalf("stored session: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("stored session mode = %o, want 600", info.Mode().Perm())
+	}
+	data, _ := os.ReadFile(file)
+	if strings.Contains(string(data), "hunter2") {
+		t.Error("stored session contains the password")
+	}
+
+	refuse(http.StatusUnauthorized) // expired
+	call(http.StatusOK, 2)
+	refuse(http.StatusForbidden) // stale CSRF token
+	call(http.StatusOK, 3)
+	call(http.StatusOK, 3) // the renewed session was stored
+
+	// Without a stored session the login is fresh, so a 403 is a real refusal.
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	refuse(http.StatusForbidden)
+	call(http.StatusForbidden, 4)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.loginWithCookie {
+		t.Error("a login request carried the old session cookie")
 	}
 }
 

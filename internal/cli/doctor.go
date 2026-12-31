@@ -137,6 +137,9 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 				if clientErr != nil {
 					report["api"] = fmt.Sprintf("client init error: %s", clientErr)
 				} else {
+					// Check the credentials themselves, not a stored session or a cached answer.
+					client.ForceLogin(c)
+					c.NoCache = true
 					// The client's BaseURL is the EFFECTIVE dial target after the
 					// UNIFI_HOST override; cfg.BaseURL is the stored/default value.
 					// Surfacing both makes a stale-config mismatch obvious.

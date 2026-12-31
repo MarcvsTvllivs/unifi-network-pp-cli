@@ -315,7 +315,7 @@ Flags switches near their PoE power budget from synced per-port draw.
 
 ## Auth Setup
 
-Point the CLI at your controller with UNIFI_HOST (and UNIFI_PORT, default 443). Primary auth is your controller login: set UNIFI_USERNAME and UNIFI_PASSWORD (a local admin account is recommended over a UI.com SSO account). The CLI auto-detects UniFi OS vs legacy controllers, performs the login handshake, manages the session cookie and CSRF token, and tolerates self-signed certs (UNIFI_VERIFY_SSL=false by default). A few endpoints (DPI applications/categories, firewall policy ordering) use the Network Integration API instead — set UNIFI_API_KEY (create one in the UniFi UI under Control Plane > Integrations) for those. Pick the site with UNIFI_SITE (default 'default').
+Point the CLI at your controller with UNIFI_HOST (and UNIFI_PORT, default 443). Primary auth is your controller login: set UNIFI_USERNAME and UNIFI_PASSWORD (a local admin account is recommended over a UI.com SSO account). The CLI auto-detects UniFi OS vs legacy controllers, performs the login handshake, manages the session cookie and CSRF token, keeps the session between calls (one file per controller and user, mode 600, next to the config file; `auth logout` deletes it), and tolerates self-signed certs (UNIFI_VERIFY_SSL=false by default). A few endpoints (DPI applications/categories, firewall policy ordering) use the Network Integration API instead — set UNIFI_API_KEY (create one in the UniFi UI under Control Plane > Integrations) for those. Pick the site with UNIFI_SITE (default 'default').
 
 Run `unifi-network-pp-cli doctor` to verify setup.
 
